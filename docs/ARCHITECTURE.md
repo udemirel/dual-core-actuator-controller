@@ -9,7 +9,7 @@ This enforces a deterministic **Master-Slave Boot** sequence: Core 0 configures 
 1. **Flush & Wake (`SEV`):** Core 0 flushes the FIFO, pushes `0`, and asserts a `SEV` (Send Event) hardware signal to wake Core 1 from its `WFE` state.
 2. **Handshake Echo:** Core 1 wakes up and echoes `0` back to confirm readiness for initialization parameters.
 3. **Vector Table (`VTOR`) Configuration:** Core 0 transmits the interrupt vector table address; Core 1 writes it to its own `VTOR` register and echoes confirmation.
-4. **Stack Pointer (`MSP`) Isolation:** Core 0 transmits the top address of Core 1's dedicated stack (`__StackOneTop` in `SCRATCH_Y`); Core 1 loads its Main Stack Pointer (`SP`) register and echoes confirmation.
+4. **Stack Pointer (`MSP`) Isolation:** Core 0 transmits the top address of Core 1's dedicated stack (`__StackOneTop` in `SCRATCH_X`); Core 1 loads its Main Stack Pointer (`SP`) register and echoes confirmation.
 5. **Entry Point (`PC`) Execution:** Core 0 transmits the target function pointer (`core1_realtime_entry`); Core 1 echoes confirmation and branches its Program Counter (`PC`) to begin real-time execution.
 
 ---
@@ -25,11 +25,12 @@ The Inter-Core FIFO is **not** Flash storage or general-purpose SRAM; it is a de
 
 ---
 
-## 3. Hardware Spinlocks vs. Interrupt Disabling
+## 3. Spinlocks vs. Interrupt Disabling
 
 On a single-core MCU, disabling interrupts (`__disable_irq()`) suffices to protect a critical section. On a multi-core MCU, disabling interrupts on Core 0 **does not stop Core 1** from concurrently accessing the same SRAM address:
 
-* **Atomic Hardware Lock:** `spin_lock_blocking()` performs an atomic, single-cycle hardware test-and-set on an SIO spinlock register **and** disables local interrupts on the calling core to prevent self-deadlock from an ISR.
+* **Atomic Lock:** `spin_lock_blocking()` atomically acquires the lock **and** disables local interrupts on the calling core to prevent self-deadlock from an ISR.
+* **RP2350 erratum E2 — software spinlocks:** The SIO block provides 32 hardware spinlock registers, but on RP2350 writes to certain other SIO registers can alias onto them (erratum **RP2350-E2**). The Pico SDK therefore defaults to `PICO_USE_SW_SPIN_LOCKS=1` on RP2350: `spin_lock_*` is implemented with the Cortex-M33 exclusive monitor (`LDAEX`/`STREX`) on a lock word in SRAM. The API is identical; the mechanism is not. Lesson: always check the silicon errata before relying on a hardware feature.
 * **Limitations of `volatile`:** Using `volatile` alone enforces compiler memory visibility/ordering but does **not** prevent *data tearing* when updating multi-field structures across concurrent cores.
 
 ---
@@ -38,6 +39,7 @@ On a single-core MCU, disabling interrupts (`__disable_irq()`) suffices to prote
 
 To prevent stack collisions and satisfy **Freedom From Interference (FFI)** principles (cf. CAST-32A / AMC 20-193):
 
-* **Core 0 Stack:** Mapped to `SCRATCH_X` (`4 KB` dedicated SRAM bank, `0x20080xxx`).
-* **Core 1 Stack:** Mapped to `SCRATCH_Y` (`4 KB` dedicated SRAM bank, `0x20081xxx`).
+* **Core 0 Stack:** Mapped to `SCRATCH_Y` (`4 KB` dedicated SRAM bank, `0x20081000–0x20081FFF`, top = `__StackTop`).
+* **Core 1 Stack:** Mapped to `SCRATCH_X` (`4 KB` dedicated SRAM bank, `0x20080000–0x20080FFF`, top = `__StackOneTop`).
+* Source: `pico-sdk/src/rp2_common/pico_standard_link/script_include/section_end.incl`; verify with `arm-none-eabi-nm` on the ELF.
 * **Static Allocation:** Zero dynamic heap allocation (`malloc`/`free`) is permitted anywhere in the firmware.
