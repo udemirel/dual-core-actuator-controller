@@ -3,6 +3,7 @@
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "hardware/sync.h" /* __dmb() makrosunu içerir */
+#include "shared_ipc.h"    /* Header'ın derlendiğini garanti eder */
 
 #define TOTAL_MESSAGES 100000U
 
@@ -59,7 +60,12 @@ int main(void) {
         }
         received_count++;
 
-        /* 4. Core 1 yeni veri yazabilsin diye bayrağı indir */
+        /* 4. MEMORY BARRIER: Payload okuması, bayrak indirilmeden ÖNCE tamamlanmış
+         *    olarak gözlemlensin. Aksi halde (load->store reordering) Core 1 yeni
+         *    değeri, Core 0 eskisini okumadan üzerine yazabilir. */
+        __dmb();
+
+        /* 5. Core 1 yeni veri yazabilsin diye bayrağı indir */
         g_data_ready = false;
     }
 

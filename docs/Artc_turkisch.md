@@ -9,7 +9,7 @@ Bu yapı deterministik bir **Master-Slave Boot** sırası sağlar: Core 0, siste
 1. **Temizleme ve Uyandırma (`SEV`):** Core 0, FIFO kuyruğunu temizler, içine `0` yazar ve Core 1'i `WFE` uyku durumundan uyandırmak için donanımsal bir `SEV` (Send Event) sinyali gönderir.
 2. **El Sıkışma Onayı:** Core 1 uyanır ve başlangıç parametrelerini almaya hazır olduğunu onaylamak için `0` değerini aynen geri gönderir.
 3. **Vektör Tablosu (`VTOR`) Yapılandırması:** Core 0, kesme vektör tablosunun (Interrupt Vector Table) bellek adresini iletir; Core 1 bunu kendi `VTOR` register'ına yazar ve onay gönderir.
-4. **Stack Pointer (`MSP`) İzolasyonu:** Core 0, Core 1'e ayrılmış özel stack alanının tepe adresini (`SCRATCH_Y` içindeki `__StackOneTop`) gönderir; Core 1 kendi Main Stack Pointer (`SP`) register'ını yükler ve onay gönderir.
+4. **Stack Pointer (`MSP`) İzolasyonu:** Core 0, Core 1'e ayrılmış özel stack alanının tepe adresini (`SCRATCH_X` içindeki `__StackOneTop`) gönderir; Core 1 kendi Main Stack Pointer (`SP`) register'ını yükler ve onay gönderir.
 5. **Başlangıç Noktası (`PC`) Yürütmesi:** Core 0, hedef fonksiyon işaretçisini (`core1_realtime_entry`) iletir; Core 1 onayı geri gönderir ve Program Counter (`PC`) register'ını bu adrese dallandırarak gerçek zamanlı yürütmeye başlar.
 
 ---
@@ -25,11 +25,12 @@ Inter-Core FIFO, bir Flash depolama alanı veya genel amaçlı SRAM **değildir*
 
 ---
 
-## 3. Donanımsal Spinlock'lar ve Kesme Kapatma Farkı
+## 3. Spinlock'lar ve Kesme Kapatma Farkı
 
 Tek çekirdekli bir mikrodenetleyicide kesmeleri kapatmak (`__disable_irq()`), kritik bir bölgeyi korumak için yeterlidir. Ancak çok çekirdekli bir işlemcide Core 0 üzerindeki kesmeleri kapatmak, **Core 1'in aynı anda aynı SRAM adresine erişmesini durdurmaz**:
 
-* **Atomik Donanım Kilidi:** `spin_lock_blocking()`, bir SIO spinlock register'ı üzerinde tek döngülük atomik "test-et ve kilitle" (test-and-set) işlemi gerçekleştirir **ve** bir kesme hizmet rutininden (ISR) kaynaklanabilecek kendi kendini kilitleme (self-deadlock) durumunu önlemek için çağıran çekirdekteki yerel kesmeleri kapatır.
+* **Atomik Kilit:** `spin_lock_blocking()`, kilidi atomik olarak alır **ve** bir kesme hizmet rutininden (ISR) kaynaklanabilecek kendi kendini kilitleme (self-deadlock) durumunu önlemek için çağıran çekirdekteki yerel kesmeleri kapatır.
+* **RP2350 errata E2 — yazılım spinlock'ları:** SIO bloğunda 32 adet donanım spinlock register'ı vardır; ancak RP2350'de bazı diğer SIO register'larına yapılan yazmalar bu register'lara yansıyabilir (errata **RP2350-E2**). Bu yüzden Pico SDK, RP2350'de varsayılan olarak `PICO_USE_SW_SPIN_LOCKS=1` kullanır: `spin_lock_*`, SRAM'deki bir kilit kelimesi üzerinde Cortex-M33'ün exclusive monitor'ü (`LDAEX`/`STREX`) ile gerçeklenir. API aynıdır, mekanizma farklıdır. Ders: bir donanım özelliğine güvenmeden önce mutlaka silikon errata'sını kontrol et.
 * **`volatile` Anahtar Kelimesinin Sınırları:** Tek başına `volatile` kullanmak derleyicinin bellek görünürlüğünü ve sıralamasını zorunlu kılar, ancak eşzamanlı çalışan çekirdekler arasında çok alanlı veri yapılarını (struct) güncellerken oluşan veri bölünmesini (*data tearing*) engellemez.
 
 ---
@@ -38,6 +39,7 @@ Tek çekirdekli bir mikrodenetleyicide kesmeleri kapatmak (`__disable_irq()`), k
 
 Stack çakışmalarını önlemek ve havacılık standartlarındaki **Girişimden Bağımsızlık (Freedom From Interference - FFI)** ilkelerini (bkz. CAST-32A / AMC 20-193) karşılamak için:
 
-* **Core 0 Stack Alanı:** `SCRATCH_X` bölümüne atanmıştır (`4 KB` özel SRAM bankası, `0x20080xxx`).
-* **Core 1 Stack Alanı:** `SCRATCH_Y` bölümüne atanmıştır (`4 KB` özel SRAM bankası, `0x20081xxx`).
+* **Core 0 Stack Alanı:** `SCRATCH_Y` bölümüne atanmıştır (`4 KB` özel SRAM bankası, `0x20081000–0x20081FFF`, tepe = `__StackTop`).
+* **Core 1 Stack Alanı:** `SCRATCH_X` bölümüne atanmıştır (`4 KB` özel SRAM bankası, `0x20080000–0x20080FFF`, tepe = `__StackOneTop`).
+* Kaynak: `pico-sdk/src/rp2_common/pico_standard_link/script_include/section_end.incl`; ELF üzerinde `arm-none-eabi-nm` ile doğrulanabilir.
 * **Statik Bellek Tahsisi:** Firmware genelinde hiçbir dinamik heap tahsisine (`malloc`/`free`) izin verilmez.
