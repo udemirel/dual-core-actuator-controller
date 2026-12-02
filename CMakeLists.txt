@@ -33,3 +33,21 @@ pico_enable_stdio_usb(${PROJECT_NAME} 1)
 pico_enable_stdio_uart(${PROJECT_NAME} 0)
 
 pico_add_extra_outputs(${PROJECT_NAME})
+
+# ---------------------------------------------------------------------------
+# Experiment 2: multicore interference measurement (separate firmware image)
+# ---------------------------------------------------------------------------
+add_executable(interference
+    src/interference.c
+)
+
+target_link_libraries(interference
+    pico_stdlib
+    pico_multicore
+    hardware_sync
+)
+
+pico_enable_stdio_usb(interference 1)
+pico_enable_stdio_uart(interference 0)
+
+pico_add_extra_outputs(interference)
