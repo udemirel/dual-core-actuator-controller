@@ -144,3 +144,102 @@ tio /dev/tty.usbmodem*                                  # output starts once the
 # inspect the generated loops
 arm-none-eabi-objdump -d build/rp2350_safety_multicore.elf | grep -A14 -E "<inc_(no_lock|spinlock|atomic)>:"
 ```
+
+---
+
+# Experiment 2 — Multicore Interference Channels (cf. CAST-32A / AMC 20-193)
+
+**Branch:** `interference` · **Source:** [`src/interference.c`](../src/interference.c) · **Firmware:** `build/interference.uf2`
+
+## Goal
+
+Find out **through which shared hardware resources** activity on core 1 changes the execution time of a fixed workload on core 0, **measure** each of these *interference channels*, then apply a **mitigation** (spatial partitioning of memory banks) and **verify** that it works.
+
+## Hardware model (RP2350)
+
+```
+   Core 0 (victim)          Core 1 (aggressor)
+          \                      /
+           +--- AHB crossbar ---+        one port per target; two masters
+          /      |       |       \       hitting the SAME target arbitrate
+   SRAM0-7    SRAM8    SRAM9   XIP cache (16 KB, shared) --- QSPI flash
+   striped   SCRATCH_X SCRATCH_Y
+   512 KB      4 KB      4 KB
+```
+
+| Region | Address | Notes |
+|---|---|---|
+| SRAM0–7 | `0x20000000` | Main RAM, word-striped across 8 banks. Default location for `.data`, `.bss` and `__not_in_flash_func` code |
+| SRAM8 = SCRATCH_X | `0x20080000` | Single 4 KB bank. Core 1 stack by default |
+| SRAM9 = SCRATCH_Y | `0x20081000` | Single 4 KB bank. Core 0 stack by default |
+| Flash (XIP) | `0x10000000` | Accessed through a 16 KB cache that **both cores share** |
+| DWT, NVIC, SysTick | `0xE0000000` | Private to each core (PPB), so the cycle counter itself is not a shared resource |
+
+## Method
+
+**Victim (core 0).** A fixed workload of 16 passes × 128 words, i.e. 2048 read-modify-writes (`p[i] = p[i] + pass + i`) on a 512-byte buffer in SRAM9. The DWT cycle counter (`DWT_CYCCNT`, 1 count = 1 CPU cycle = 6.67 ns at 150 MHz) is read **inside** the victim function, so every timed instruction is fetched from the location under test. Interrupts are masked during each sample. The first 8 samples are discarded as warm-up, then 200 samples give min / mean / max.
+
+**Aggressor (core 1).** A tight loop that does one of the following until core 0 posts a stop command to the SIO FIFO:
+- writes a 512-byte buffer in SRAM9, SRAM8 or SRAM0–7, or
+- reads a 64 KB table in flash with a 32-byte stride, which repeatedly evicts the shared 16 KB XIP cache.
+
+The aggressor polls the FIFO status register directly, so its loop never calls into flash. The placement of every function and buffer was checked with `arm-none-eabi-nm`, and the absence of calls in the hot loops with `objdump`.
+
+**Part A** places the victim and aggressor code in the default locations (striped SRAM or flash). **Part B** applies the mitigation: the victim's **code, data and stack** all live in SRAM9, and the aggressor's **code** lives in SRAM8.
+
+## Results (Pico 2, 150 MHz, Debug build, values in CPU cycles)
+
+### Part A — identifying the channels
+
+| # | Victim code | Core 1 activity | Min | Mean | Max | Slowdown |
+|---|---|---|---:|---:|---:|---:|
+| S0 | SRAM0–7 | idle | 22 634 | 22 634 | 22 634 | 1.00x |
+| S1 | SRAM0–7 | writes SRAM9 (victim data bank) | 23 163 | 23 168 | 23 173 | 1.02x |
+| S2 | SRAM0–7 | writes SRAM8 (other bank) | 23 057 | 23 074 | 23 094 | 1.01x |
+| S3 | SRAM0–7 | writes SRAM0–7 (victim **code** banks) | 24 539 | 24 541 | 24 546 | 1.08x |
+| S4 | Flash | idle | 22 634 | 22 634 | 22 634 | 1.00x |
+| S5 | Flash | reads 64 KB of flash (XIP cache thrash) | 265 355 | 266 582 | 267 753 | **11.77x** |
+
+### Part B — mitigation: victim fully isolated in SRAM9, aggressor code in SRAM8
+
+| # | Core 1 activity | Min | Mean | Max | Slowdown |
+|---|---|---:|---:|---:|---:|
+| S6 | idle (baseline) | 22 650 | 22 650 | 22 650 | 1.00x |
+| S7 | writes SRAM9 (**same bank** as victim) | 28 879 | 28 894 | 28 913 | **1.27x** |
+| S8 | writes SRAM8 | 22 650 | 22 650 | 22 650 | **1.00x, zero jitter** |
+| S9 | writes SRAM0–7 | 22 650 | 22 650 | 22 650 | **1.00x, zero jitter** |
+| S10 | reads 64 KB of flash (XIP cache thrash) | 22 650 | 22 650 | 22 650 | **1.00x, zero jitter** |
+
+## Analysis
+
+### 1. Single-core execution is fully deterministic
+In every baseline (S0, S4, S6), min = mean = max: all 200 samples took exactly the same number of cycles. A Cortex-M33 without caches in the data path is cycle-exact, so **all** of the variation in the other rows comes from the second core.
+
+### 2. The shared XIP cache is by far the largest channel (≈ 8–12x)
+When the victim executes from flash, its instructions are normally served from the XIP cache, and it runs exactly as fast as code in SRAM (S4 = S0). Core 1 never touches the victim's code or data. It only reads its own data from flash. Even so, it evicts the victim's cache lines, so every victim instruction fetch becomes a QSPI flash access.
+
+The magnitude depends on the link layout. An earlier build, with only a small code change that moved the victim to a different flash address, measured **7.92x** for the same scenario. With a shared cache, the WCET of a critical function depends on *where unrelated code is linked*. This is the main reason shared caches are hard to bound in certification.
+
+### 3. Instruction fetch is an interference channel too
+In Part A, writing to a *different* bank (S2) slowed the victim down about as much as writing to *its own data bank* (S1). Both cores fetched their instructions from striped SRAM0–7, and the Cortex-M33 has no instruction cache, so the dominant contention was on **code fetch**, not on data. S3, where core 1 writes directly into those code banks, shows the largest SRAM effect (8 %). Where the code lives matters as much as where the data lives.
+
+### 4. Spatial partitioning closes the channels completely
+Once the victim's code, data and stack were moved to SRAM9 (Part B), the aggressor patterns that previously cost 1–12x (S8, S9, S10) had **no measurable effect**: identical cycle counts and zero jitter, indistinguishable from the idle baseline. This includes the cache-thrash case, because the victim no longer uses flash at all.
+
+### 5. A partition holds only while nobody else uses it
+When core 1 writes into the victim's own bank (S7), the slowdown rises to **1.27x**. Now every victim instruction fetch, data access and stack access competes with core 1. Bank isolation is therefore only valid together with a **rule that no other bus master accesses that bank**. In a real system this rule has to be **enforced**, for example with the MPU and with DMA channel restrictions. It cannot simply be assumed.
+
+## Takeaways for safety-critical multicore design
+
+1. **Identify the channels, then measure them.** The intuitive model ("different data bank = no interference") was wrong. The measurement exposed instruction fetch as a channel.
+2. **Shared caches are the dominant risk**, both because of their magnitude and because the effect depends on the link layout.
+3. **Spatial partitioning works, and it can be verified.** Core-private memory for the critical partition's code, data and stack removed interference down to zero cycles.
+4. **Partitions must be enforced.** Isolation is a property of the whole system (other cores, DMA, debug). It is not a property of the critical code alone.
+5. **Report measurements together with their conditions.** Clock, build type, code placement and the exact aggressor pattern all change the numbers.
+
+## Limitations
+
+- Synthetic victim and aggressor patterns. A real application's sensitivity will differ.
+- DMA, PIO and USB as additional bus masters were not exercised.
+- Debug build (`-Og`). Results were taken from single runs of 200 samples each.
+- Arbitration details of the RP2350 bus fabric (priorities, fairness) were not configured or characterised.
