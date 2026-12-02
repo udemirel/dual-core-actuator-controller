@@ -51,3 +51,22 @@ pico_enable_stdio_usb(interference 1)
 pico_enable_stdio_uart(interference 0)
 
 pico_add_extra_outputs(interference)
+
+# ---------------------------------------------------------------------------
+# Experiment 3: enforcing the partition with the MPU (separate firmware image)
+# ---------------------------------------------------------------------------
+add_executable(mpu_isolation
+    src/mpu_isolation.c
+)
+
+target_link_libraries(mpu_isolation
+    pico_stdlib
+    pico_multicore
+    hardware_sync
+    hardware_exception
+)
+
+pico_enable_stdio_usb(mpu_isolation 1)
+pico_enable_stdio_uart(mpu_isolation 0)
+
+pico_add_extra_outputs(mpu_isolation)
